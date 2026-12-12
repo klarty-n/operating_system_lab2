@@ -7,3 +7,6 @@ add_compile_options(-Wall -Wextra)
 
 add_executable(parent parent.c)
 add_executable(child child.c)
+
+find_package(Threads REQUIRED)
+target_link_libraries(parent PRIVATE Threads::Threads)

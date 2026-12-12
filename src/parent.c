@@ -4,6 +4,8 @@
 #include <sys/wait.h>  
 #include <errno.h>
 #include <signal.h>
+#include <pthread.h>
+#include <string.h>
 
 #define CHILD_PATH "./child"  
 #define CHILD_ERR_FD 3   
@@ -26,6 +28,37 @@ static int write_all(int fd, const char *buf, size_t len) {
         written += (size_t)n;
     }
     return 0;
+}
+
+struct error_reader {
+    int fd;
+    int failed;
+};
+
+static void *forward_errors(void *arg) {
+    struct error_reader *reader = arg;
+    char buffer[4096];
+
+    while (1) {
+        ssize_t bytes_read = read(reader->fd, buffer, sizeof(buffer));
+        if (bytes_read == -1) {
+            if (errno == EINTR) {
+                continue;
+            }
+            perror("read from pipe2");
+            reader->failed = 1;
+            break;
+        }
+        if (bytes_read == 0) {
+            break;
+        }
+        if (write_all(STDOUT_FILENO, buffer, (size_t)bytes_read) == -1) {
+            reader->failed = 1;
+            break;
+        }
+    }
+
+    return NULL;
 }
 
 int main(void)
@@ -106,7 +139,21 @@ int main(void)
         close(pipe1[0]); 
         close(pipe2[1]); 
 
+        struct error_reader reader = {pipe2[0], 0};
+        pthread_t reader_thread;
+        int thread_error = pthread_create(&reader_thread, NULL, forward_errors, &reader);
+        if (thread_error != 0) {
+            fprintf(stderr, "pthread_create: %s\n", strerror(thread_error));
+            close(pipe1[1]);
+            forward_errors(&reader);
+            close(pipe2[0]);
+            waitpid(pid, NULL, 0);
+            free(file_name);
+            return EXIT_FAILURE;
+        }
+
         printf("enter string to send to child process:\n");
+        fflush(stdout);
 
         char *line = NULL;
         size_t cap = 0;
@@ -124,30 +171,7 @@ int main(void)
 
         free(line);
         close(pipe1[1]);
-        
-        char buffer[4096];
-        ssize_t bytes_read;
-
-        while (1) {
-            bytes_read = read(pipe2[0], buffer, sizeof(buffer));
-            
-            if (bytes_read == -1) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                perror("read from pipe2");
-                break;
-            }
-            
-            if (bytes_read == 0) {
-                break;
-            }
-            
-            if (write_all(STDOUT_FILENO, buffer, bytes_read) == -1) {
-                break;
-            }
-        }
-
+        pthread_join(reader_thread, NULL);
         close(pipe2[0]);
 
         int status;
@@ -166,6 +190,6 @@ int main(void)
         }
 
         free(file_name);
-        return EXIT_SUCCESS;
+        return reader.failed ? EXIT_FAILURE : EXIT_SUCCESS;
     }
 }
